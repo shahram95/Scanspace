@@ -12,8 +12,49 @@ struct CaptureView: View {
     @StateObject private var captureManager = CaptureManager()
     @State private var showSessionBrowser = false
     @State private var showError = false
+    @State private var showPermissionSetup = false
     
     var body: some View {
+        ZStack {
+            if showPermissionSetup {
+                // Show permission setup view
+                PermissionSetupView {
+                    showPermissionSetup = false
+                    captureManager.startARSession()
+                }
+            } else {
+                // Normal capture interface
+                captureContent
+            }
+        }
+        .sheet(isPresented: $showSessionBrowser) {
+            SessionBrowserView(captureManager: captureManager)
+        }
+        .alert("Error", isPresented: $showError, presenting: captureManager.errorMessage) { _ in
+            Button("OK") {
+                captureManager.errorMessage = nil
+            }
+        } message: { errorMessage in
+            Text(errorMessage)
+        }
+        .onChange(of: captureManager.errorMessage) { _, newValue in
+            showError = newValue != nil
+            // Check if error is camera permission related
+            if let message = newValue, message.contains("Camera access") {
+                showPermissionSetup = true
+            }
+        }
+        .onAppear {
+            captureManager.startARSession()
+        }
+        .onDisappear {
+            captureManager.pauseARSession()
+        }
+    }
+    
+    // MARK: - Views
+    
+    private var captureContent: some View {
         ZStack {
             // AR Camera view
             ARViewContainer(arSession: captureManager.arSession)
@@ -74,25 +115,6 @@ struct CaptureView: View {
                 }
                 .padding(.bottom, 40)
             }
-        }
-        .sheet(isPresented: $showSessionBrowser) {
-            SessionBrowserView(captureManager: captureManager)
-        }
-        .alert("Error", isPresented: $showError, presenting: captureManager.errorMessage) { _ in
-            Button("OK") {
-                captureManager.errorMessage = nil
-            }
-        } message: { errorMessage in
-            Text(errorMessage)
-        }
-        .onChange(of: captureManager.errorMessage) { _, newValue in
-            showError = newValue != nil
-        }
-        .onAppear {
-            captureManager.startARSession()
-        }
-        .onDisappear {
-            captureManager.pauseARSession()
         }
     }
     

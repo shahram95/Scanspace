@@ -6,6 +6,7 @@
 //
 
 import ARKit
+import AVFoundation
 import Combine
 
 /// Manages ARSession and coordinates frame capture and writing
@@ -55,16 +56,67 @@ final class CaptureManager: NSObject, ObservableObject {
     
     // MARK: - AR Session Configuration
     
+    /// Checks camera authorization status
+    func checkCameraAuthorization() async -> Bool {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            print("✓ Camera access authorized")
+            return true
+            
+        case .notDetermined:
+            print("⚠️ Camera access not determined, requesting...")
+            let granted = await AVCaptureDevice.requestAccess(for: .video)
+            if granted {
+                print("✓ Camera access granted")
+            } else {
+                print("❌ Camera access denied by user")
+                errorMessage = "Camera access denied. Please enable camera access in Settings > Privacy & Security > Camera > Scanspace"
+            }
+            return granted
+            
+        case .denied:
+            print("❌ Camera access denied")
+            errorMessage = "Camera access denied. Please enable camera access in Settings > Privacy & Security > Camera > Scanspace"
+            return false
+            
+        case .restricted:
+            print("❌ Camera access restricted")
+            errorMessage = "Camera access restricted. This may be due to parental controls or device management."
+            return false
+            
+        @unknown default:
+            print("❌ Unknown camera authorization status")
+            errorMessage = "Unable to determine camera access status"
+            return false
+        }
+    }
+    
     /// Configures and starts the AR session
     func startARSession() {
+        // Check camera authorization first
+        Task {
+            let authorized = await checkCameraAuthorization()
+            guard authorized else {
+                print("❌ Cannot start AR session without camera access")
+                return
+            }
+            
+            await configureAndRunARSession()
+        }
+    }
+    
+    /// Configures and runs the AR session (called after authorization check)
+    private func configureAndRunARSession() async {
         let configuration = ARWorldTrackingConfiguration()
         
-        // Enable scene depth (LiDAR)
+        // Enable scene depth (LiDAR) if available
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
             configuration.frameSemantics = [.sceneDepth]
+            print("✓ LiDAR depth capture enabled")
         } else {
-            errorMessage = "This device does not support LiDAR depth capture"
-            return
+            print("⚠️ LiDAR not available - running without depth capture")
+            errorMessage = "This device does not support LiDAR depth capture. RGB capture only."
+            // Continue anyway to allow RGB-only capture
         }
         
         // Select highest resolution video format for wide camera
@@ -108,12 +160,10 @@ final class CaptureManager: NSObject, ObservableObject {
     func startRecording() async throws {
         guard !isRecording else { return }
         
-        // Check available disk space (require at least 25 GB)
-        // Calculation: ~2.1 GB/min × 11.9 min ≈ 25 GB
-        // This provides ~12 minutes of recording time at 4K60
-        let requiredSpace: Int64 = 25_000_000_000 // 25 GB
+        // Check available disk space (require at least 1 GB)
+        let requiredSpace: Int64 = 1_000_000_000 // 1 GB
         guard hasSufficientDiskSpace(required: requiredSpace) else {
-            throw WriterError.fileSystemError("Insufficient disk space. Need at least 25 GB free.")
+            throw WriterError.fileSystemError("Insufficient disk space. Need at least 1 GB free.")
         }
         
         // Begin background task protection
@@ -319,10 +369,10 @@ extension CaptureManager: ARSessionDelegate {
             guard let self = self else { return }
             
             Task { @MainActor in
-                guard self.isRecording else { return }
-                
-                // Update tracking state
+                // Always update tracking state (needed for UI even when not recording)
                 self.trackingState = frame.camera.trackingState
+
+                guard self.isRecording else { return }
                 
                 // Validate depth data exists
                 guard frame.sceneDepth != nil else {
@@ -347,32 +397,30 @@ extension CaptureManager: ARSessionDelegate {
                 let currentFrameIndex = self.frameCount
                 self.frameCount += 1  // Increment immediately to reserve this index
                 
-                // CRITICAL FIX #2: Retain pixel buffers before async dispatch
-                // CVPixelBuffer may be released by ARKit once we return from this callback
-                let retainedPixelBuffer = frame.capturedImage
-                CVPixelBufferRetain(retainedPixelBuffer)
+                // CRITICAL FIX #2: Capture pixel buffers before async dispatch
+                // Swift's ARC automatically retains these when captured in closures
+                let capturedPixelBuffer = frame.capturedImage
+                let capturedDepthMap = frame.sceneDepth?.depthMap
+                let capturedConfidenceMap = frame.sceneDepth?.confidenceMap
                 
-                let retainedDepthMap = frame.sceneDepth?.depthMap
-                if let depthMap = retainedDepthMap {
-                    CVPixelBufferRetain(depthMap)
-                }
+                // Capture other frame data
+                let capturedTransform = frame.camera.transform
+                let capturedIntrinsics = frame.camera.intrinsics
+                let capturedTrackingState = frame.camera.trackingState
+                let capturedImageResolution = frame.camera.imageResolution
+                let capturedTimestamp = frame.timestamp
                 
-                let retainedConfidenceMap = frame.sceneDepth?.confidenceMap
-                if let confidenceMap = retainedConfidenceMap {
-                    CVPixelBufferRetain(confidenceMap)
-                }
-                
-                // Create frame data with retained buffers
+                // Create frame data with captured buffers
                 let frameData = FrameData(
                     frameIndex: currentFrameIndex,  // Use captured index
-                    timestamp: frame.timestamp,
-                    pixelBuffer: retainedPixelBuffer,
-                    depthMap: retainedDepthMap,
-                    confidenceMap: retainedConfidenceMap,
-                    cameraTransform: frame.camera.transform,
-                    intrinsics: frame.camera.intrinsics,
-                    trackingState: frame.camera.trackingState,
-                    imageResolution: frame.camera.imageResolution
+                    timestamp: capturedTimestamp,
+                    pixelBuffer: capturedPixelBuffer,
+                    depthMap: capturedDepthMap,
+                    confidenceMap: capturedConfidenceMap,
+                    cameraTransform: capturedTransform,
+                    intrinsics: capturedIntrinsics,
+                    trackingState: capturedTrackingState,
+                    imageResolution: capturedImageResolution
                 )
                 
                 // Capture writers inside closure to avoid race condition
@@ -412,14 +460,7 @@ extension CaptureManager: ARSessionDelegate {
                         failures.append("Pose: \(error.localizedDescription)")
                     }
                     
-                    // Release retained pixel buffers after writing
-                    CVPixelBufferRelease(retainedPixelBuffer)
-                    if let depthMap = retainedDepthMap {
-                        CVPixelBufferRelease(depthMap)
-                    }
-                    if let confidenceMap = retainedConfidenceMap {
-                        CVPixelBufferRelease(confidenceMap)
-                    }
+                    // Pixel buffers are automatically released by ARC when no longer needed
                     
                     if !failures.isEmpty {
                         print("❌ Frame \(frameData.frameIndex) write errors: \(failures.joined(separator: ", "))")

@@ -123,11 +123,25 @@ extension ARCamera.TrackingState {
     }
     
     /// Whether tracking is good enough for capture
+    /// Returns true for normal tracking, and limited states that can still produce usable data
     var isGoodForCapture: Bool {
-        if case .normal = self {
+        switch self {
+        case .normal:
             return true
+        case .limited(let reason):
+            // Allow capture during initialization (tracking will improve)
+            // and relocalizing (temporary state)
+            switch reason {
+            case .initializing, .relocalizing:
+                return true
+            case .excessiveMotion, .insufficientFeatures:
+                return false
+            @unknown default:
+                return false
+            }
+        case .notAvailable:
+            return false
         }
-        return false
     }
 }
 
